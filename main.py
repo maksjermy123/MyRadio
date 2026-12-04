@@ -1639,7 +1639,7 @@ async def handle_user_message(message: dict):
 
 # Маркер сборки: виден в / и в /diag/plans — по нему удалённо проверяем,
 # что Render задеплоил именно эту ревизию (кэш/сон/не тот URL и т.п.).
-BUILD_MARKER = "initdata-cache-2026-11-15"
+BUILD_MARKER = "devtz-follow-2026-12-04"
 
 # Сердцебиение планировщика (in-memory, живёт и умирает вместе с процессом).
 # Назначение — УДАЛЁННО ответить на вопрос «а тикает ли планировщик вообще?»:
@@ -3764,6 +3764,21 @@ class BibleSettingsBody(BaseModel):
     notify_on: bool
     init_data: Optional[str] = None
 
+class BibleTzBody(BaseModel):
+    """v1.5.18: актуализация пояса напоминаний при открытии аппа.
+    Раньше notify_tz закреплялся в БД один раз — при сохранении времени
+    напоминания (/plan/register|/plan/settings, v1.5.6). Переезд пользователя
+    в другой пояс (Хельсинки → Минск) НЕ менял его: напоминания продолжали
+    уходить по старому поясу — 09:00 Helsinki = 10:00 Minsk. Перевод
+    зима/лето zoneinfo покрывал, а смену пояса устройства — никто.
+    Фронтенд при каждом открытии аппа шлёт сюда актуальный IANA-пояс
+    (Intl.DateTimeFormat().resolvedOptions().timeZone); мы обновляем
+    notify_tz у ВСЕХ планов пользователя, настенное HH:MM не трогаем:
+    09:00 остаётся 09:00, но уже по местному времени устройства."""
+    user_id: int
+    notify_tz: str = Field(max_length=64)
+    init_data: Optional[str] = None
+
 class BibleMergeDaysBody(BaseModel):
     user_id: int
     plan_id: str = Field(max_length=64)
@@ -4163,6 +4178,60 @@ async def bible_settings(request: Request, body: BibleSettingsBody):
         patch["notify_tz"] = notify_fields["notify_tz"]
     await sb_patch(body.user_id, body.plan_id, patch)
     return {"ok": True}
+
+@app.post("/plan/tz")
+@limiter.limit("30/minute")
+async def bible_tz(request: Request, body: BibleTzBody):
+    """Актуализация notify_tz у ВСЕХ планов пользователя (v1.5.18).
+
+    Вызывается фронтендом один раз за открытие аппа (pushDeviceTz из
+    syncBackend). Настенное время (notify_hour_msk/notify_minute_msk) НЕ
+    меняем — смысл в том, что 09:00 теперь означает 09:00 в новом поясе.
+    Строки с уже актуальным поясом не переписываем: PATCH идёт с фильтром
+    or=(notify_tz.is.null,notify_tz.neq.<tz>) — тот же приём, что и в
+    sb_get_due для last_read_date (PostgREST neq не матчит NULL).
+
+    Отказы мягкие: неизвестный пояс/нет колонки/сбой хранилища —
+    {"ok": false, ...} без исключения, напоминания продолжают уходить по
+    прежнему поясу до следующего открытия аппа."""
+    _require_bible_user(body.user_id, body.init_data)
+    tz_name = (body.notify_tz or "").strip()
+    try:
+        ZoneInfo(tz_name)
+    except Exception:
+        log.warning(f"plan/tz: пользователь {body.user_id} прислал неизвестный пояс '{tz_name}'")
+        return {"ok": False, "error": "unknown tz"}
+    if not await _notify_tz_available():
+        return {"ok": False, "error": "notify_tz column missing"}
+    rows = await _sb_fetch_all("plan_progress", {
+        "user_id": f"eq.{body.user_id}",
+        "select": "plan_id,notify_tz",
+    })
+    if not isinstance(rows, list):
+        return {"ok": False, "error": "storage read failed"}
+    stale = [r for r in rows if (r.get("notify_tz") or "") != tz_name]
+    if not stale:
+        return {"ok": True, "changed": 0, "tz": tz_name}
+    old_tz = next(((r.get("notify_tz") or "—") for r in stale), "?")
+    client = HTTP_CLIENT
+    r = await client.patch(
+        f"{SUPABASE_URL}/rest/v1/plan_progress",
+        headers=SB_HEADERS,
+        params={
+            "user_id": f"eq.{body.user_id}",
+            "or": "(notify_tz.is.null,notify_tz.neq." + tz_name + ")",
+        },
+        json={"notify_tz": tz_name},
+    )
+    if r.status_code >= 300:
+        try:
+            err = r.json()
+        except Exception:
+            err = r.text[:200]
+        log.error(f"[plan/tz] FAILED {r.status_code} for {body.user_id}: {err}")
+        return {"ok": False, "error": "storage update failed"}
+    log.info(f"notify_tz: user {body.user_id}: пояс {old_tz} → {tz_name} (планов: {len(stale)})")
+    return {"ok": True, "changed": len(stale), "tz": tz_name}
 
 # ── Endpoints: единый аккаунт (полное состояние приложения) ──
 
