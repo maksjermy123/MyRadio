@@ -1639,7 +1639,7 @@ async def handle_user_message(message: dict):
 
 # Маркер сборки: виден в / и в /diag/plans — по нему удалённо проверяем,
 # что Render задеплоил именно эту ревизию (кэш/сон/не тот URL и т.п.).
-BUILD_MARKER = "devtz-follow-2026-12-04"
+BUILD_MARKER = "group-reading-mvp-2026-12-04"
 
 # Сердцебиение планировщика (in-memory, живёт и умирает вместе с процессом).
 # Назначение — УДАЛЁННО ответить на вопрос «а тикает ли планировщик вообще?»:
@@ -4232,6 +4232,463 @@ async def bible_tz(request: Request, body: BibleTzBody):
         return {"ok": False, "error": "storage update failed"}
     log.info(f"notify_tz: user {body.user_id}: пояс {old_tz} → {tz_name} (планов: {len(stale)})")
     return {"ok": True, "changed": len(stale), "tz": tz_name}
+
+# ── v1.5.19: Групповое чтение ─────────────────────────────────────────────
+# Совместное чтение одного плана: группа = код из 6 знаков + название + план,
+# состав в group_members, лидерборд собирается из СУЩЕСТВУЮЩИХ строк
+# plan_progress по плану группы — прогресс НИКОГДА не дублируется.
+# Таблицы создаёт владелец одним SQL-скриптом (download/group_tables.sql);
+# до выполнения скрипта групповые эндпоинты отвечают
+# {"ok": false, "error": "feature_not_enabled"} и не ломают остальное API —
+# тот же приём, что у notify_tz в v1.5.6: наличие таблиц проверяем запросом
+# и кэшируем на 10 минут, после SQL фича включается сама, без деплоя.
+# Правила (утверждены владельцем 04.12): рейтинг по проценту прочитанных
+# дней, стрик виден всем участникам, до 100 человек в группе, одна активная
+# группа на человека, выход в два тапа без потери личного прогресса.
+
+_GROUP_MAX_MEMBERS = 100
+# Код приглашения без похожих символов (нет 0/O/1/I): код читается вслух
+# и вводится руками без ошибок — ровно как в макете («например A7KD3M»).
+_GROUP_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_GROUPS = {"ok": False, "checked_at": 0.0}
+_GROUPS_TTL = 600.0  # сек; отрицательный результат тоже перепроверяем
+
+
+class GroupCreateBody(BaseModel):
+    user_id: int
+    title: str = Field(default="", max_length=40)
+    plan_id: str = Field(max_length=64)
+    init_data: Optional[str] = None
+
+
+class GroupJoinBody(BaseModel):
+    user_id: int
+    code: str = Field(max_length=16)
+    # True — подтверждённая смена группы («выйти из X и вступить в Y» одним
+    # действием). Без force вступление при наличии другой активной группы
+    # возвращает already_in_group, и решение остаётся за человеком.
+    force: bool = False
+    init_data: Optional[str] = None
+
+
+class GroupLeaveBody(BaseModel):
+    user_id: int
+    code: Optional[str] = Field(default=None, max_length=16)
+    init_data: Optional[str] = None
+
+
+def _require_bible_user_payload(user_id: int, init_data: Optional[str]) -> dict:
+    """То же, что _require_bible_user, но возвращает payload initData:
+    групповым эндпоинтам из него нужно имя вступающего (из Telegram)."""
+    if not BIBLE_BOT_TOKEN:
+        log.error(f"_require_bible_user_payload: BIBLE_BOT_TOKEN не настроен — запрос отклонён (user_id={user_id})")
+        raise HTTPException(status_code=503, detail="bible bot authentication unavailable")
+    if not init_data:
+        raise HTTPException(401, "missing init data")
+    payload = verify_telegram_init_data(init_data, BIBLE_BOT_TOKEN, max_age_seconds=INIT_DATA_MAX_AGE_SECONDS)
+    if payload is None:
+        raise HTTPException(401, "invalid init data")
+    real_user_id = (payload.get("user") or {}).get("id")
+    if not real_user_id or int(real_user_id) != int(user_id):
+        raise HTTPException(403, "user_id does not match init data")
+    return payload
+
+
+def _tg_display_name(payload: dict) -> str:
+    """Имя участника группы из initData: «Имя» или «Имя Ф.»; username —
+    последний рубеж. Ограничение 60 знаков: длиннее имена рвут лидерборд.
+    Обновление имени происходит при каждом (ре)вступлении — смена имени
+    в Telegram подхватывается без фоновой синхронизации."""
+    u = (payload or {}).get("user") or {}
+    fn = str(u.get("first_name") or "").strip()
+    ln = str(u.get("last_name") or "").strip()
+    if fn and ln:
+        name = f"{fn} {ln[0]}."
+    else:
+        name = fn or ln or str(u.get("username") or "").strip() or "Участник"
+    return name[:60]
+
+
+def _gen_group_code() -> str:
+    return "".join(random.choice(_GROUP_CODE_ALPHABET) for _ in range(6))
+
+
+async def _groups_tables_available() -> bool:
+    """Есть ли таблицы групп в Supabase. Проверка кэшируется на 10 минут в
+    ОБЕ стороны: до выполнения SQL владельцем фича честно выключена, после —
+    включается сама (до 10 минут ожидания), без перезапуска сервиса."""
+    now = time.time()
+    if now - _GROUPS["checked_at"] < _GROUPS_TTL:
+        return _GROUPS["ok"]
+    try:
+        r = await HTTP_CLIENT.get(
+            f"{SUPABASE_URL}/rest/v1/reading_groups",
+            headers=SB_HEADERS, params={"limit": "1"},
+        )
+        ok = r.status_code == 200
+    except Exception:
+        ok = False
+    _GROUPS["ok"] = ok
+    _GROUPS["checked_at"] = now
+    if not ok:
+        log.warning("[groups] таблица reading_groups недоступна — фича выключена (владелец ещё не выполнил SQL?)")
+    return ok
+
+
+async def sb_group_by_code(code: str):
+    r = await HTTP_CLIENT.get(
+        f"{SUPABASE_URL}/rest/v1/reading_groups",
+        headers=SB_HEADERS, params={"code": f"eq.{code}", "limit": "1"},
+    )
+    if r.status_code != 200:
+        return None
+    rows = r.json()
+    return rows[0] if isinstance(rows, list) and rows else None
+
+
+async def sb_group_active_members(code: str):
+    """Живые участники группы (left_at пуст). None = сбой запроса — callers
+    различают «пусто» и «не знаем», чтобы не архивировать живую группу и не
+    пускать людей в полную на время сетевого сбоя."""
+    try:
+        r = await HTTP_CLIENT.get(
+            f"{SUPABASE_URL}/rest/v1/group_members",
+            headers=SB_HEADERS,
+            params={"group_code": f"eq.{code}", "left_at": "is.null",
+                    "order": "joined_at.asc", "limit": "1000"},
+        )
+    except Exception:
+        return None
+    if r.status_code != 200:
+        return None
+    rows = r.json()
+    return rows if isinstance(rows, list) else []
+
+
+async def sb_member_active_row(user_id: int):
+    """Активное членство пользователя (правило «одна активная группа»)."""
+    r = await HTTP_CLIENT.get(
+        f"{SUPABASE_URL}/rest/v1/group_members",
+        headers=SB_HEADERS,
+        params={"user_id": f"eq.{user_id}", "left_at": "is.null", "limit": "1"},
+    )
+    if r.status_code != 200:
+        return None
+    rows = r.json()
+    return rows[0] if isinstance(rows, list) and rows else None
+
+
+async def sb_progress_for_users(plan_id: str, user_ids: list) -> dict:
+    """Прогресс участников по плану группы ОДНИМ запросом PostgREST
+    (user_id=in.(...)). Возвращает {user_id: {days_done, streak,
+    last_read_date, title}}. Полный список чужих дней наружу не уходит —
+    /group/state отдаёт только его длину; title нужен для plan_title:
+    участники, у которых плана группы нет в своём аппарате, всё равно
+    должны видеть его человеческое название (а не id «c17239...»)."""
+    if not user_ids:
+        return {}
+    try:
+        r = await HTTP_CLIENT.get(
+            f"{SUPABASE_URL}/rest/v1/plan_progress",
+            headers=SB_HEADERS,
+            params={
+                "plan_id": f"eq.{plan_id}",
+                "user_id": "in.(" + ",".join(str(u) for u in user_ids) + ")",
+                "select": "user_id,days_done,streak,last_read_date,title",
+            },
+        )
+    except Exception:
+        return {}
+    if r.status_code != 200:
+        return {}
+    out = {}
+    try:
+        for row in r.json():
+            out[row.get("user_id")] = row
+    except Exception:
+        pass
+    return out
+
+
+def _group_public(grp: dict) -> dict:
+    return {
+        "code": grp.get("code"),
+        "title": (grp.get("title") or "").strip(),
+        "plan_id": grp.get("plan_id"),
+        "archived": bool(grp.get("archived_at")),
+    }
+
+
+async def _group_leave_row(group_code: str, user_id: int) -> bool:
+    """Помечает участника вышедшим (left_at=now). Возвращает True, только
+    если строка реально нашлась и обновилась (return=representation) —
+    иначе «выйти» молча врало бы об успехе, как когда-то sb_upsert."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    r = await HTTP_CLIENT.patch(
+        f"{SUPABASE_URL}/rest/v1/group_members",
+        headers={**SB_HEADERS, "Prefer": "return=representation"},
+        params={"group_code": f"eq.{group_code}", "user_id": f"eq.{user_id}",
+                "left_at": "is.null"},
+        json={"left_at": now_iso},
+    )
+    if r.status_code >= 300:
+        try:
+            err = r.json()
+        except Exception:
+            err = r.text[:200]
+        log.error(f"[groups] PATCH left_at FAILED {r.status_code} для {user_id}/{group_code}: {err}")
+        return False
+    try:
+        updated = r.json()
+    except Exception:
+        updated = []
+    return bool(isinstance(updated, list) and updated)
+
+
+async def _group_archive_if_empty(group_code: str) -> bool:
+    """Последний участник вышел → группа закрывается (archived_at), ссылка
+    перестаёт работать. None от sb_group_active_members (сбой) — НЕ архивируем:
+    закрыть живую группу по сетевому сбою хуже, чем пропустить закрытие."""
+    remaining = await sb_group_active_members(group_code)
+    if remaining is None:
+        return False
+    if remaining:
+        return False
+    r = await HTTP_CLIENT.patch(
+        f"{SUPABASE_URL}/rest/v1/reading_groups",
+        headers=SB_HEADERS, params={"code": f"eq.{group_code}"},
+        json={"archived_at": datetime.now(timezone.utc).isoformat()},
+    )
+    if r.status_code >= 300:
+        try:
+            err = r.json()
+        except Exception:
+            err = r.text[:200]
+        log.error(f"[groups] архивация {group_code} FAILED {r.status_code}: {err}")
+        return False
+    log.info(f"[groups] группа {group_code} закрыта: участников не осталось")
+    return True
+
+
+@app.post("/group/create")
+@limiter.limit("30/minute")
+async def group_create(request: Request, body: GroupCreateBody):
+    """Создать группу: код из 6 знаков, название (можно пустое), план.
+    Создатель сразу становится первым участником — его строка существует
+    с первого дня. Антиспам: не более трёх созданных групп в сутки на
+    человека и одна активная группа на человека (правила документа)."""
+    payload = _require_bible_user_payload(body.user_id, body.init_data)
+    if not await _groups_tables_available():
+        return {"ok": False, "error": "feature_not_enabled"}
+    plan_id = (body.plan_id or "").strip()[:64]
+    if not plan_id:
+        return {"ok": False, "error": "plan required"}
+    active = await sb_member_active_row(body.user_id)
+    if active:
+        cur = await sb_group_by_code(active.get("group_code") or "")
+        return {"ok": False, "error": "already_in_group",
+                "current": {"code": active.get("group_code"),
+                            "title": ((cur or {}).get("title") or "").strip()}}
+    # Антиспам: считаем группы, созданные этим человеком за сегодня (UTC).
+    day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0,
+                                                   microsecond=0).isoformat()
+    created_today = 0
+    try:
+        r = await HTTP_CLIENT.get(
+            f"{SUPABASE_URL}/rest/v1/reading_groups",
+            headers=SB_HEADERS,
+            params={"created_by": f"eq.{body.user_id}",
+                    "created_at": f"gte.{day_start}", "select": "code"},
+        )
+        rows = r.json() if r.status_code == 200 else []
+        created_today = len(rows) if isinstance(rows, list) else 0
+    except Exception:
+        created_today = 0
+    if created_today >= 3:
+        return {"ok": False, "error": "too_many_created"}
+    title = (body.title or "").strip()[:40]
+    # Коллизии кода (включая закрытые группы — их коды не переиспользуем)
+    # разрешаем перегенерацией; 32^6 ≈ 1.07 млрд, вероятность ничтожна.
+    code = None
+    for _ in range(5):
+        cand = _gen_group_code()
+        if not await sb_group_by_code(cand):
+            code = cand
+            break
+    if not code:
+        return {"ok": False, "error": "code generation failed"}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    r = await HTTP_CLIENT.post(
+        f"{SUPABASE_URL}/rest/v1/reading_groups",
+        headers=SB_HEADERS,
+        json={"code": code, "title": title, "plan_id": plan_id,
+              "created_by": body.user_id, "created_at": now_iso},
+    )
+    if r.status_code >= 300:
+        try:
+            err = r.json()
+        except Exception:
+            err = r.text[:200]
+        log.error(f"[groups] INSERT group FAILED {r.status_code}: {err}")
+        return {"ok": False, "error": "storage write failed"}
+    r = await HTTP_CLIENT.post(
+        f"{SUPABASE_URL}/rest/v1/group_members",
+        headers=SB_HEADERS,
+        json={"group_code": code, "user_id": body.user_id,
+              "name": _tg_display_name(payload), "joined_at": now_iso,
+              "left_at": None},
+    )
+    if r.status_code >= 300:
+        # Группа без состава бессмысленна: закрываем её и честно сообщаем о сбое.
+        await HTTP_CLIENT.patch(
+            f"{SUPABASE_URL}/rest/v1/reading_groups",
+            headers=SB_HEADERS, params={"code": f"eq.{code}"},
+            json={"archived_at": now_iso},
+        )
+        try:
+            err = r.json()
+        except Exception:
+            err = r.text[:200]
+        log.error(f"[groups] INSERT member FAILED {r.status_code}: {err}")
+        return {"ok": False, "error": "storage write failed"}
+    log.info(f"[groups] создана группа {code} «{title}» план={plan_id} владелец={body.user_id}")
+    return {"ok": True, "group": {"code": code, "title": title, "plan_id": plan_id}}
+
+
+@app.post("/group/join")
+@limiter.limit("30/minute")
+async def group_join(request: Request, body: GroupJoinBody):
+    """Вступить по коду. Повторное вступление после выхода проходит по той же
+    ссылке: строка участника оживляется (left_at снова пуст, имя обновлено).
+    Если человек уже в другой группе — без force возвращаем already_in_group
+    с её названием: фронт показывает «выйти из X и вступить в Y?», и только
+    подтверждённая смена (force=True) уходит из прежней группы, попутно
+    закрывая её, если она опустела. Регистрацию плана группы делает
+    ФРОНТЕНД существующим /plan/register — бэкенд личные планы не трогает."""
+    payload = _require_bible_user_payload(body.user_id, body.init_data)
+    if not await _groups_tables_available():
+        return {"ok": False, "error": "feature_not_enabled"}
+    code = (body.code or "").strip().upper()[:16]
+    grp = await sb_group_by_code(code) if code else None
+    if not grp:
+        return {"ok": False, "error": "not_found"}
+    if grp.get("archived_at"):
+        return {"ok": False, "error": "closed"}
+    members = await sb_group_active_members(code)
+    if members is None:
+        return {"ok": False, "error": "storage read failed"}
+    if any(m.get("user_id") == body.user_id for m in members):
+        return {"ok": True, "already": True, "group": _group_public(grp)}
+    if len(members) >= _GROUP_MAX_MEMBERS:
+        return {"ok": False, "error": "full", "members_count": len(members)}
+    current = await sb_member_active_row(body.user_id)
+    if current and current.get("group_code") != code:
+        if not body.force:
+            cur = await sb_group_by_code(current.get("group_code") or "")
+            return {"ok": False, "error": "already_in_group",
+                    "current": {"code": current.get("group_code"),
+                                "title": ((cur or {}).get("title") or "").strip()}}
+        await _group_leave_row(current.get("group_code"), body.user_id)
+        await _group_archive_if_empty(current.get("group_code"))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    r = await HTTP_CLIENT.post(
+        f"{SUPABASE_URL}/rest/v1/group_members?on_conflict=group_code,user_id",
+        headers={**SB_HEADERS, "Prefer": "resolution=merge-duplicates,return=representation"},
+        json={"group_code": code, "user_id": body.user_id,
+              "name": _tg_display_name(payload), "joined_at": now_iso,
+              "left_at": None},
+    )
+    if r.status_code >= 300:
+        try:
+            err = r.json()
+        except Exception:
+            err = r.text[:200]
+        log.error(f"[groups] JOIN FAILED {r.status_code} для {body.user_id}/{code}: {err}")
+        return {"ok": False, "error": "storage write failed"}
+    log.info(f"[groups] {body.user_id} вступил в {code} «{(grp.get('title') or '').strip()}»")
+    return {"ok": True, "group": _group_public(grp)}
+
+
+@app.get("/group/state")
+@limiter.limit("60/minute")
+async def group_state(request: Request, user_id: int, code: Optional[str] = None,
+                      init_data: Optional[str] = None):
+    """Данные группы и лидерборд. Подпись initData ОБЯЗАТЕЛЬНА всегда
+    (лидерборд — чужая религиозная практика; отдавать её любому, кто знает
+    user_id, нельзя — см. историю fail-closed в /plan/status). Без code —
+    «моя группа» по активному членству; с code — группа по коду (диалог
+    вступления). НЕ-участник получает только витрину: название, план, число
+    участников. Строки участников: доля дней, стрик (решение владельца —
+    виден всем) и дата последнего чтения по ЛОКАЛЬНОЙ дате отметившегося —
+    «читал сегодня» значит сегодня по его часам, как и во всём аппарате."""
+    _require_bible_user_payload(user_id, init_data)
+    if not await _groups_tables_available():
+        return {"ok": False, "error": "feature_not_enabled"}
+    grp = None
+    if code:
+        grp = await sb_group_by_code(code.strip().upper()[:16])
+    else:
+        active = await sb_member_active_row(user_id)
+        if active:
+            grp = await sb_group_by_code(active.get("group_code") or "")
+    if not grp:
+        return {"ok": True, "group": None, "member": False}
+    gpub = _group_public(grp)
+    members = await sb_group_active_members(grp["code"])
+    if members is None:
+        return {"ok": False, "error": "storage read failed"}
+    gpub["members_count"] = len(members)
+    is_member = any(m.get("user_id") == user_id for m in members)
+    if not is_member:
+        return {"ok": True, "group": gpub, "member": False, "members": []}
+    ids = [m.get("user_id") for m in members if m.get("user_id") is not None]
+    prog = await sb_progress_for_users(grp.get("plan_id") or "", ids)
+    # Заголовок плана группы берём из строк прогресса участников (первый
+    # непустой): id плана создателя-кастомизатора бессмысленен для остальных.
+    plan_title = next((str(p.get("title")).strip()[:120]
+                       for p in prog.values() if p.get("title")), "")
+    if plan_title:
+        gpub["plan_title"] = plan_title
+    out = []
+    for m in members:
+        p = prog.get(m.get("user_id")) or {}
+        try:
+            streak = int(p.get("streak") or 0)
+        except (TypeError, ValueError):
+            streak = 0
+        out.append({
+            "user_id": m.get("user_id"),
+            "name": (m.get("name") or "Участник")[:60],
+            "days": len(p.get("days_done") or []),
+            "streak": streak,
+            "last_read_date": p.get("last_read_date") or None,
+        })
+    return {"ok": True, "group": gpub, "member": True, "members": out}
+
+
+@app.post("/group/leave")
+@limiter.limit("30/minute")
+async def group_leave(request: Request, body: GroupLeaveBody):
+    """Выйти из группы: строка участника помечается датой выхода — история
+    сохраняется, список живых участников сокращается. Личный план, прогресс
+    и напоминания НЕ трогаются: группа ничего не «забирает» с собой.
+    Последний ушедший закрывает группу: ссылка перестаёт работать, повторное
+    вступление по ней честно отвечает «группа закрыта»."""
+    _require_bible_user_payload(body.user_id, body.init_data)
+    if not await _groups_tables_available():
+        return {"ok": False, "error": "feature_not_enabled"}
+    code = (body.code or "").strip().upper()[:16] if body.code else None
+    if not code:
+        active = await sb_member_active_row(body.user_id)
+        code = (active or {}).get("group_code")
+    if not code:
+        return {"ok": False, "error": "not_in_group"}
+    left = await _group_leave_row(code, body.user_id)
+    if not left:
+        return {"ok": False, "error": "not_in_group"}
+    archived = await _group_archive_if_empty(code)
+    log.info(f"[groups] {body.user_id} вышел из {code} (архивирована: {archived})")
+    return {"ok": True, "archived": archived}
 
 # ── Endpoints: единый аккаунт (полное состояние приложения) ──
 
