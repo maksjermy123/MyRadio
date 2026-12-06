@@ -752,6 +752,11 @@ function planSummary(d){
   var maxStreak=d.max_streak||0;
   var daysDone=(d.days_count!=null)?d.days_count:((d.days_done&&d.days_done.length)||0);
   var streak=(d.last_read_date===planToday()||d.last_read_date===planYesterday())?rawStreak:0;
+  /* v1.5.21: план группы помечается «👥» (бэкенд отдаёт is_group в
+     /plan/status) — у группы и личного плана бывает одно название, и без
+     пометки две строки невозможно различить (кейс владельца 06.12.2026). */
+  var title=planTitle(d);
+  if(d.is_group)title='👥 '+title;
   /* Лаг с сервера — тот же расчёт, что в напоминаниях; локальный planLag
      — только fallback, пока сервер ещё не отдаёт поле lag. */
   var lag=(d.lag!=null)?d.lag:planLag(d.start_date,d.days_done);
@@ -765,7 +770,7 @@ function planSummary(d){
   } else {
     emoji='🌱';headline='Ты начал план — читай дальше!';
   }
-  return {emoji:emoji,headline:headline,streak:streak,daysDone:daysDone,title:planTitle(d)};
+  return {emoji:emoji,headline:headline,streak:streak,daysDone:daysDone,title:title};
 }
 function renderPlanProgress(body,plans){
   if(!plans||!plans.length){renderPlanInvite(body);return;}
