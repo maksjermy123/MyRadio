@@ -3887,6 +3887,32 @@ def _msk_yesterday_iso() -> str:
     return (datetime.now(MSK) - timedelta(days=1)).date().isoformat()
 
 
+def _yesterday_slot_done(row: dict, yesterday_iso: str) -> bool:
+    """v1.5.20: отмечен ли вчерашний календарный слот плана в days_done.
+    Слот = (дата вчера − start_date).days + 1. Честный признак «день фактически
+    прочитан», независимый от last_read_date: сама отметка могла не долететь до
+    проснувшегося Render (вечерний холодный старт 30-60 с, вебвью закрыли
+    раньше), и день доварил self-heal из app_state или дожала очередь bpend.
+    jsonb-дни могут прийти строками — приводим аккуратно, мусор игнорируем."""
+    start_raw = str(row.get("start_date") or "")[:10]
+    if not start_raw:
+        return False
+    try:
+        from datetime import date as _date
+        slot = (_date.fromisoformat(yesterday_iso) - _date.fromisoformat(start_raw)).days + 1
+    except ValueError:
+        return False
+    if slot < 1:
+        return False
+    for d in (row.get("days_done") or []):
+        try:
+            if int(d) == slot:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def _effective_streak(row: dict) -> int:
     """Серверный аналог клиентского effStreak(): стрик действителен, только
     если last_read_date ∈ {сегодня, вчера} (по МСК, как вся система
@@ -3894,11 +3920,21 @@ def _effective_streak(row: dict) -> int:
     есть — у пользователя, давно не открывавшего бота, уведомление и виджет
     показывали «🔥 5 дней подряд» при давно сломанной серии, расходясь с
     бейджем самого мини-аппа (там effStreck давал 0). max_streak НЕ трогаем —
-    это личный рекорд и он не «протухает»."""
+    это личный рекорд и он не «протухает».
+    v1.5.20: если last_read_date протух, но вчерашний слот плана отмечен в
+    days_done — серия СЧИТАЕТСЯ живой, а не «прервавшейся»: день был прочитан,
+    просто отметка не долетела до бэкенда вовремя (см. _yesterday_slot_done)."""
     last = (row.get("last_read_date") or "")[:10]
     if not last:
         return 0
     if last in (_msk_today_iso(), _msk_yesterday_iso()):
+        return int(row.get("streak", 0) or 0)
+    # v1.5.20: день был прочитан (вчерашний слот в days_done — его доварил
+    # self-heal из app_state или дожала очередь bpend), но сам POST /plan/read
+    # до бэкенда не долетел и last_read_date остался позавчерашним. Раньше
+    # это вело к ложному «Серия прервалась» в утреннем напоминании и к
+    # обнулению серии следующей отметкой. Доверяем покрытию days_done.
+    if _yesterday_slot_done(row, _msk_yesterday_iso()):
         return int(row.get("streak", 0) or 0)
     return 0
 
@@ -4003,7 +4039,14 @@ async def bible_read(request: Request, body: BibleReadBody):
     if last == yesterday:
         streak += 1
     elif last != today:
-        streak = 1
+        # v1.5.20: сброс серии честен, только если вчерашний день реально не
+        # отмечен. Если вчерашний слот есть в days_done (отметка не долетела
+        # вчера, день доварил self-heal / дожала очередь bpend) — человек
+        # серию не рвал: продолжаем счёт вместо обнуления до 1.
+        if _yesterday_slot_done(row, yesterday):
+            streak += 1
+        else:
+            streak = 1
     max_streak = max(row.get("max_streak", 0), streak)
     days_done = list(set((row.get("days_done") or []) + [body.day_number]))
     await sb_patch(body.user_id, body.plan_id, {
