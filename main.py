@@ -1639,7 +1639,7 @@ async def handle_user_message(message: dict):
 
 # Маркер сборки: виден в / и в /diag/plans — по нему удалённо проверяем,
 # что Render задеплоил именно эту ревизию (кэш/сон/не тот URL и т.п.).
-BUILD_MARKER = "plan-attribution-2026-12-06"
+BUILD_MARKER = "group-nudge-2026-12-07"
 
 # Сердцебиение планировщика (in-memory, живёт и умирает вместе с процессом).
 # Назначение — УДАЛЁННО ответить на вопрос «а тикает ли планировщик вообще?»:
@@ -4369,6 +4369,13 @@ class GroupLeaveBody(BaseModel):
     init_data: Optional[str] = None
 
 
+class GroupNudgeBody(BaseModel):
+    user_id: int
+    code: str = Field(max_length=16)
+    target_user_id: int
+    init_data: Optional[str] = None
+
+
 def _require_bible_user_payload(user_id: int, init_data: Optional[str]) -> dict:
     """То же, что _require_bible_user, но возвращает payload initData:
     групповым эндпоинтам из него нужно имя вступающего (из Telegram)."""
@@ -4403,6 +4410,61 @@ def _tg_display_name(payload: dict) -> str:
 
 def _gen_group_code() -> str:
     return "".join(random.choice(_GROUP_CODE_ALPHABET) for _ in range(6))
+
+
+# ── v1.5.22: «позвать читать» (/group/nudge) ──────────────────────────────
+# Кнопка «👋 Позвать» на строке участника, который ещё не отметил сегодня:
+# бот получателя присылает ему одно сообщение с кнопкой «Открыть план».
+# Антиспам без новой таблицы (SQL владельца не требуется): дневные лимиты в
+# памяти процесса + обязательное условие «получатель СЕГОДНЯ не читал».
+# Перезапуск процесса обнуляет лимиты — в худшем случае несколько лишних
+# сообщений в сутки, но не бесконечный спам: SlowAPI 10/minute поверх.
+_NUDGE_SEND_CAP = 10  # отправил позвать максимум 10 раз за сутки (по всем)
+_NUDGE_RECV_CAP = 3   # одному человеку максимум 3 позыва за сутки
+_NUDGES = {"day": "", "sent": defaultdict(int), "recv": defaultdict(int)}
+
+
+def _nudge_caps_allow(sender_id: int, target_id: int, now_utc: datetime) -> tuple:
+    """Проверка дневных лимитов. Граница суток — UTC (проще и честно
+    документировано; «сегодня не читал» при этом считается по поясу
+    ПОЛУЧАТЕЛЯ, как и во всём аппарате). Возвращает (ok, error_code)."""
+    day = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    if _NUDGES["day"] != day:  # смена суток — чистим счётчики разом
+        _NUDGES["day"] = day
+        _NUDGES["sent"].clear()
+        _NUDGES["recv"].clear()
+    if _NUDGES["sent"][sender_id] >= _NUDGE_SEND_CAP:
+        return False, "send_cap"
+    if _NUDGES["recv"][target_id] >= _NUDGE_RECV_CAP:
+        return False, "recv_cap"
+    return True, ""
+
+
+def _nudge_caps_register(sender_id: int, target_id: int, now_utc: datetime) -> None:
+    """Регистрируем позыв ТОЛЬКО после успешной доставки: недоставленное
+    сообщение (получатель не открывал бота) лимит не съедает."""
+    _NUDGES["sent"][sender_id] += 1
+    _NUDGES["recv"][target_id] += 1
+
+
+def _nudge_target_missed_today(row: dict, now_utc: datetime) -> bool:
+    """Не отметился ли получатель сегодня ПО СВОЕМУ поясу (тот же критерий,
+    что в _row_is_due_now у напоминаний): None в last_read_date или дата <
+    локального сегодня — значит «позвать» уместно. Пустая строка = у
+    получателя вообще нет строки плана группы (не зарегистрировал) —
+    позвать можно."""
+    name = (row.get("notify_tz") or "").strip() if isinstance(row, dict) else ""
+    tz = MSK
+    if name:
+        try:
+            tz = ZoneInfo(name)
+        except Exception:
+            tz = MSK
+    try:
+        local_today = now_utc.astimezone(tz).date().isoformat()
+    except Exception:
+        local_today = now_utc.astimezone(MSK).date().isoformat()
+    return (row.get("last_read_date") or "")[:10] != local_today
 
 
 async def _groups_tables_available() -> bool:
@@ -4500,6 +4562,28 @@ async def sb_progress_for_users(plan_id: str, user_ids: list) -> dict:
     except Exception:
         pass
     return out
+
+
+async def sb_progress_row_full(plan_id: str, user_id: int):
+    """Одна строка plan_progress с поясом получателя (для /group/nudge):
+    last_read_date + notify_tz (если колонка есть) + title. None = строки
+    нет (план группы у получателя не зарегистрирован) или сбой чтения —
+    оба случая для позыва трактуются как «сегодня не читал»."""
+    try:
+        tz_ok = await _notify_tz_available()
+        sel = "last_read_date,title" + (",notify_tz" if tz_ok else "")
+        r = await HTTP_CLIENT.get(
+            f"{SUPABASE_URL}/rest/v1/plan_progress",
+            headers=SB_HEADERS,
+            params={"plan_id": f"eq.{plan_id}", "user_id": f"eq.{user_id}",
+                    "select": sel, "limit": "1"},
+        )
+    except Exception:
+        return None
+    if r.status_code != 200:
+        return None
+    rows = r.json()
+    return rows[0] if isinstance(rows, list) and rows else None
 
 
 def _group_public(grp: dict) -> dict:
@@ -4698,6 +4782,24 @@ async def group_join(request: Request, body: GroupJoinBody):
         log.error(f"[groups] JOIN FAILED {r.status_code} для {body.user_id}/{code}: {err}")
         return {"ok": False, "error": "storage write failed"}
     log.info(f"[groups] {body.user_id} вступил в {code} «{(grp.get('title') or '').strip()}»")
+    # v1.5.22: создатель узнаёт о новичке — раньше группа росла молча, и
+    # владелец группы мог неделями не замечать вступивших. Уведомление НЕ
+    # влияет на результат вступления (любая ошибка доставки — молча в лог),
+    # создателю не пишем о его собственном вступлении и при повторном
+    # «already» — там ранний return выше.
+    try:
+        _creator = grp.get("created_by")
+        if _creator and int(_creator) != int(body.user_id):
+            _fresh = await sb_group_active_members(code)
+            _cnt = f" — участников: {len(_fresh)}" if isinstance(_fresh, list) else ""
+            _gtitle = _html.escape((grp.get("title") or "").strip() or "без названия")
+            await bible_send(
+                int(_creator),
+                f"👤 <b>{_html.escape(_tg_display_name(payload))}</b> вступил "
+                f"в вашу группу «{_gtitle}»{_cnt}.",
+            )
+    except Exception as _e:
+        log.warning(f"[groups] notify creator FAILED для {code}: {_e}")
     return {"ok": True, "group": _group_public(grp)}
 
 
@@ -4781,6 +4883,64 @@ async def group_leave(request: Request, body: GroupLeaveBody):
     archived = await _group_archive_if_empty(code)
     log.info(f"[groups] {body.user_id} вышел из {code} (архивирована: {archived})")
     return {"ok": True, "archived": archived}
+
+
+@app.post("/group/nudge")
+@limiter.limit("10/minute")
+async def group_nudge(request: Request, body: GroupNudgeBody):
+    """v1.5.22 «позвать читать»: участник просит бота напомнить соседу по
+    группе, что сегодняшний день ещё не отмечен. Границы честного позыва:
+    • оба — живые участники ОДНОЙ группы, звать себя нельзя;
+    • получатель СЕГОДНЯ не читал (по ЕГО поясу, как в напоминаниях) —
+      прочитавшему позыв не нужен, кнопка и не отправит его;
+    • дневные лимиты в памяти (отправил ≤10/сутки, получил ≤3/сутки,
+      регистрация только после успешной доставки) + SlowAPI 10/minute.
+    Сообщение шлёт бота «План чтения»: получатель его точно открывал, но
+    мог заблокировать — «chat not found»/«bot was blocked» отдаём как
+    no_chat, чтобы фронт объяснил это отправителю, лимит не тратится."""
+    payload = _require_bible_user_payload(body.user_id, body.init_data)
+    if not await _groups_tables_available():
+        return {"ok": False, "error": "feature_not_enabled"}
+    if body.target_user_id == body.user_id:
+        return {"ok": False, "error": "self"}
+    code = (body.code or "").strip().upper()[:16]
+    grp = await sb_group_by_code(code) if code else None
+    if not grp or grp.get("archived_at"):
+        return {"ok": False, "error": "not_found"}
+    members = await sb_group_active_members(code)
+    if members is None:
+        return {"ok": False, "error": "storage read failed"}
+    ids = {m.get("user_id") for m in members}
+    if body.user_id not in ids or body.target_user_id not in ids:
+        return {"ok": False, "error": "not_member"}
+    now_utc = datetime.now(timezone.utc)
+    okc, reason = _nudge_caps_allow(body.user_id, body.target_user_id, now_utc)
+    if not okc:
+        return {"ok": False, "error": reason}
+    plan_id = grp.get("plan_id") or ""
+    row = await sb_progress_row_full(plan_id, body.target_user_id) or {}
+    if not _nudge_target_missed_today(row, now_utc):
+        return {"ok": False, "error": "already_today"}
+    plan_title = (row.get("title") or "").strip() or "групповой план"
+    gtitle = (grp.get("title") or "").strip() or "без названия"
+    text = (
+        f"👋 <b>{_html.escape(_tg_display_name(payload))}</b> из вашей группы "
+        f"«{_html.escape(gtitle)}» зовёт читать «{_html.escape(plan_title[:120])}»!\n\n"
+        f"Сегодняшний день ещё не отмечен — отметьте его, и группа увидит ваш прогресс."
+    )
+    markup = {"inline_keyboard": [[{"text": "📖 Открыть план",
+                                    "web_app": {"url": _bible_url(plan_id or None)}}]]}
+    res = await bible_send(body.target_user_id, text, markup)
+    if isinstance(res, dict) and res.get("ok") is False:
+        desc = str(res.get("description") or "").lower()
+        if "chat not found" in desc or "bot was blocked" in desc or "user deactivated" in desc:
+            log.info(f"[groups] nudge {body.user_id}->{body.target_user_id} в {code}: no_chat")
+            return {"ok": False, "error": "no_chat"}
+        log.error(f"[groups] nudge {body.user_id}->{body.target_user_id} в {code}: {desc[:120]}")
+        return {"ok": False, "error": "send_failed"}
+    _nudge_caps_register(body.user_id, body.target_user_id, now_utc)
+    log.info(f"[groups] nudge OK {body.user_id}->{body.target_user_id} в {code}")
+    return {"ok": True}
 
 # ── Endpoints: единый аккаунт (полное состояние приложения) ──
 
