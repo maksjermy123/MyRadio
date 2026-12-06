@@ -1639,7 +1639,7 @@ async def handle_user_message(message: dict):
 
 # Маркер сборки: виден в / и в /diag/plans — по нему удалённо проверяем,
 # что Render задеплоил именно эту ревизию (кэш/сон/не тот URL и т.п.).
-BUILD_MARKER = "group-reading-mvp-2026-12-04"
+BUILD_MARKER = "plan-attribution-2026-12-06"
 
 # Сердцебиение планировщика (in-memory, живёт и умирает вместе с процессом).
 # Назначение — УДАЛЁННО ответить на вопрос «а тикает ли планировщик вообще?»:
@@ -3939,6 +3939,46 @@ def _effective_streak(row: dict) -> int:
     return 0
 
 
+# ── v1.5.21: атрибуция планов группы ──────────────────────────────────────
+# Стрики в данных ВСЕГДА считались по строкам (user_id, plan_id) и не
+# смешивались: /plan/read, виджет, напоминания работают со своей строкой
+# каждого плана. Проблема владельца (кейс 06.12.2026: «из-за группового
+# слетел стрик хронологического») — атрибуция, а не математика: план группы
+# регистрируется тем же /plan/register и часто носит ТОТ ЖЕ title, что и
+# личный план (группа читает каталоговый «Хронологический Новый Завет»),
+# поэтому утреннее «Серия прервалась» по НЕПРОЧИТАННОЙ ГРУППЕ невозможно
+# отличить от напоминания по личному плану. Помечаем групповые строки везде,
+# где они видны пользователю: напоминания («· 👥 группа») и /plan/status
+# (поле is_group для обоих приложений).
+async def _user_group_plan_id(user_id: int, cache: dict | None = None) -> Optional[str]:
+    """plan_id активной группы пользователя (или None). Один запрос пары
+    «членство → группа» на пользователя, с опциональным кэшем на забег
+    рассылки: в минутном тике у человека может быть несколько планов на
+    одну минуту — нельзя ходить в Supabase за каждым."""
+    if cache is not None and user_id in cache:
+        return cache[user_id]
+    ans = None
+    try:
+        m = await sb_member_active_row(user_id)
+        if m:
+            g = await sb_group_by_code(m.get("group_code") or "")
+            if g and not g.get("archived_at"):
+                ans = g.get("plan_id") or None
+    except Exception:
+        ans = None
+    if cache is not None:
+        cache[user_id] = ans
+    return ans
+
+
+def _mark_group_row(row: dict, group_plan_id: Optional[str]) -> dict:
+    """Копия строки plan_progress с флагом is_group (мутируемая копия —
+    исходные строки sb_get_all переиспользуются только на чтение)."""
+    out = dict(row)
+    out["is_group"] = bool(group_plan_id) and row.get("plan_id") == group_plan_id
+    return out
+
+
 def _public_plan_row(row: dict) -> dict:
     """Срез строки plan_progress для НЕподписанных запросов (виджет «План»
     в радио). Остаётся только то, что виджет реально рисует: стрик, рекорд,
@@ -3979,6 +4019,13 @@ async def bible_status(request: Request, user_id: int, plan_id: Optional[str] = 
     Инициализация init_data: сначала заголовок, потом query (query оставлен
     на один релиз для обратной совместимости старых фронтов, потом убрать)."""
     signed = _verify_signed_user(request, user_id, init_data)
+    # v1.5.21: один групповой запрос на вызов — каждая строка ответа получает
+    # честный is_group, чтобы оба приложения могли пометить план группы «👥»
+    # и напоминание/карточку нельзя было спутать с личным планом.
+    try:
+        group_plan_id = await _user_group_plan_id(user_id)
+    except Exception:
+        group_plan_id = None
     if plan_id:
         row = await sb_get_one(user_id, plan_id)
         if not row:
@@ -3986,6 +4033,7 @@ async def bible_status(request: Request, user_id: int, plan_id: Optional[str] = 
         if not signed:
             log.warning("/plan/status без подписи: user_id=%s", user_id)
             return {"registered": False}
+        row = _mark_group_row(row, group_plan_id)
         if signed == "bible":
             return {"registered": True, **row}
         return {"registered": True, **_public_plan_row(row)}
@@ -3993,6 +4041,7 @@ async def bible_status(request: Request, user_id: int, plan_id: Optional[str] = 
     if not signed:
         log.warning("/plan/status без подписи: user_id=%s", user_id)
         return {"registered": False, "plans": []}
+    rows = [_mark_group_row(r, group_plan_id) for r in rows]
     if signed == "bible":
         return {"registered": bool(rows), "plans": rows}
     return {"registered": bool(rows), "plans": [_public_plan_row(r) for r in rows]}
@@ -5167,16 +5216,22 @@ async def _disable_reminders_for_blocked_user(user_id: int) -> None:
     )
     log.info(f"bible: user_id={user_id} — 403 от Telegram (бот заблокирован), напоминания отключены для всех его планов")
 
-def _build_reminder_body(u: dict):
+def _build_reminder_body(u: dict, is_group: bool = False):
     """Текст напоминания для одной строки plan_progress. Возвращает None,
     если напоминать рано (план создан сегодня). Вынесено из
     bible_send_reminders, чтобы догоняющая рассылка bible_catchup_missed
     писала ровно те же тексты — вторая копия этого кода неизбежно
-    разъехалась бы с первой."""
+    разъехалась бы с первой.
+    v1.5.21: is_group=True добавляет к названию пометку «· 👥 группа» —
+    план группы часто называется как личный, и без пометки «Серия
+    прервалась» по группе выглядит поломкой личного стрика (кейс
+    владельца 06.12.2026)."""
     streak = _effective_streak(u)
     lag = _days_behind(u)
     ahead = _days_ahead(u)
     title = _plan_title(u)
+    if is_group:
+        title = f"{title} · 👥 группа"
     days_done_n = len(u.get("days_done") or [])
     if days_done_n == 0:
         # План выбран, но не прочитано НИ ОДНОГО дня. Раньше такие
@@ -5266,6 +5321,7 @@ async def bible_send_reminders():
     _DIAG["last_tick_at"] = now_iso
     _DIAG["last_tick_due"] = len(users) if isinstance(users, list) else -1
     blocked_this_run = set()  # не бить по Supabase повторно, если у юзера несколько планов на одну минуту
+    _grp_plan_cache: dict = {}  # v1.5.21: один групповой запрос на пользователя на забег
     for u in users:
       # Сбой на ОДНОМ пользователе (таймаут Supabase, битая строка) не должен
       # прерывать рассылку всем остальным — иначе вся минута напоминаний
@@ -5283,7 +5339,10 @@ async def bible_send_reminders():
             await _self_heal_days_from_state(u)
         except Exception:
             pass
-        body = _build_reminder_body(u)
+        body = _build_reminder_body(
+            u,
+            is_group=(await _user_group_plan_id(u["user_id"], _grp_plan_cache)) == u.get("plan_id"),
+        )
         if body is None:
             _DIAG["skip_body_none"] += 1
             log.warning(f"reminder: текст не построен, пропуск {u.get('user_id')}/{u.get('plan_id')}")
@@ -5364,6 +5423,7 @@ async def bible_catchup_missed(now_msk, mark_late: bool = True) -> int:
     cutoff_iso = (now_msk - timedelta(seconds=55)).isoformat()
     sent_n = 0
     blocked_this_run = set()
+    _grp_plan_cache: dict = {}  # v1.5.21: один групповой запрос на пользователя на забег
     for u in rows:
       try:
         try:
@@ -5407,7 +5467,10 @@ async def bible_catchup_missed(now_msk, mark_late: bool = True) -> int:
             await _self_heal_days_from_state(u)
         except Exception:
             pass
-        body = _build_reminder_body(u)
+        body = _build_reminder_body(
+            u,
+            is_group=(await _user_group_plan_id(u["user_id"], _grp_plan_cache)) == u.get("plan_id"),
+        )
         if body is None:
             _DIAG["skip_body_none"] += 1
             continue
