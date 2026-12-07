@@ -19,7 +19,7 @@ import math
 import logging
 import random
 from collections import defaultdict
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from urllib.parse import unquote, parse_qsl, quote
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -1639,7 +1639,7 @@ async def handle_user_message(message: dict):
 
 # Маркер сборки: виден в / и в /diag/plans — по нему удалённо проверяем,
 # что Render задеплоил именно эту ревизию (кэш/сон/не тот URL и т.п.).
-BUILD_MARKER = "group-nudge-2026-12-07"
+BUILD_MARKER = "group-pulse-2026-12-07"
 
 # Сердцебиение планировщика (in-memory, живёт и умирает вместе с процессом).
 # Назначение — УДАЛЁННО ответить на вопрос «а тикает ли планировщик вообще?»:
@@ -1663,6 +1663,7 @@ _DIAG = {
     "last_sent_at": None,
     "skip_not_claimed": 0,    # слот уже застолблен другим тиком/забегом
     "skip_body_none": 0,      # текст напоминания не построен (после фикса дня 0 — редкость)
+    "group_waiting_sent_total": 0,  # v1.5.24 Г-4 «все читали — ждём тебя»: отправлено всего
 }
 
 @app.head("/")
@@ -4064,6 +4065,10 @@ async def bible_read(request: Request, body: BibleReadBody):
     yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
     last = row.get("last_read_date")
     if last == today and body.day_number in (row.get("days_done") or []):
+        # v1.5.24: дубль отметки — дублируем день в group_day_marks (идемпотентный
+        # upsert): если SQL владельца выполнили позже самой первой отметки,
+        # группа всё равно догонит сегодняшний день.
+        await _group_mark_write(body.user_id, body.plan_id)
         return {"ok": True, "streak": _effective_streak(row), "already": True}
     # v1.5.12: отложенная доставка из очереди bpend (клиент v1.5.15) может
     # принести отметку со СТАРОЙ local_date: день отмечен вечером, долетел
@@ -4083,6 +4088,10 @@ async def bible_read(request: Request, body: BibleReadBody):
     if _mark_dt and _last_dt and _mark_dt < _last_dt:
         days_done = list(set((row.get("days_done") or []) + [body.day_number]))
         await sb_patch(body.user_id, body.plan_id, {"days_done": days_done})
+        # v1.5.24: backfill-отметка группового плана НЕ пишет день в
+        # group_day_marks — реальный момент чтения неизвестен, а писать
+        # сегодняшний день было бы враньём (строчка догонится обычным путём,
+        # если день и правда сегодня).
         return {"ok": True, "streak": _effective_streak(row), "backfill": True}
     streak = row.get("streak", 0)
     if last == yesterday:
@@ -4102,6 +4111,9 @@ async def bible_read(request: Request, body: BibleReadBody):
         "streak": streak, "max_streak": max_streak,
         "last_read_date": today, "days_done": days_done,
     })
+    # v1.5.24 «Пульс группы»: успешная отметка группового плана дублируется
+    # в group_day_marks (сбой записи — warning, отметка не ломается).
+    await _group_mark_write(body.user_id, body.plan_id)
     return {"ok": True, "streak": streak, "max_streak": max_streak}
 
 async def _delete_progress_row(user_id: int, plan_id: str) -> tuple:
@@ -4465,6 +4477,257 @@ def _nudge_target_missed_today(row: dict, now_utc: datetime) -> bool:
     except Exception:
         local_today = now_utc.astimezone(MSK).date().isoformat()
     return (row.get("last_read_date") or "")[:10] != local_today
+
+
+# ── «Пульс группы» (v1.5.24): серия идеальных дней ────────────────────
+# Идеальный день = календарный день (по МСК — рамке всей системы
+# напоминаний), когда КАЖДЫЙ живой участник группы отметил своё чтение.
+# Отметки дней копятся в отдельной таблице group_day_marks (SQL владельца:
+# create table group_day_marks (group_code text not null, mark_date date
+# not null, user_id bigint not null, created_at timestamptz not null
+# default now(), unique (group_code, mark_date, user_id));) — таблицы нет,
+# бейдж просто не рисуется (perfect_streak=None), всё остальное работает.
+# ЧЕСТНОЕ ПРАВИЛО: серия считается не раньше дня самого ПОЗДНЕГО
+# вступившего (вступил вчера — у группы серия максимум 1, как бы читали
+# до этого остальные). Сегодняшний день попадает в серию только если
+# уже отмечен всеми: иначе серия честно заканчивается вчера.
+_GROUP_MARKS = {"ok": False, "checked_at": 0.0}
+_GROUP_MARKS_TTL = 600.0
+
+
+async def _group_marks_available() -> bool:
+    """Таблица group_day_marks доступна? Кэш 10 минут в обе стороны —
+    как у _groups_tables_available: после SQL владельца фича включается
+    сама, без перезапуска."""
+    now = time.time()
+    if now - _GROUP_MARKS["checked_at"] < _GROUP_MARKS_TTL:
+        return _GROUP_MARKS["ok"]
+    try:
+        r = await HTTP_CLIENT.get(
+            f"{SUPABASE_URL}/rest/v1/group_day_marks",
+            headers=SB_HEADERS, params={"select": "group_code", "limit": "1"},
+        )
+        _GROUP_MARKS["ok"] = (r.status_code == 200)
+    except Exception:
+        _GROUP_MARKS["ok"] = False
+    _GROUP_MARKS["checked_at"] = now
+    if _GROUP_MARKS["ok"]:
+        log.info("group_day_marks: таблица доступна — серия идеальных дней включена")
+    return _GROUP_MARKS["ok"]
+
+
+async def _group_mark_write(user_id: int, plan_id: str) -> None:
+    """Отметка чтения по ГРУППОВОМУ плану дублируется в group_day_marks
+    (idempotent upsert). Вызывается из /plan/read после успешной отметки;
+    любая ошибка — warning, отметка чтения не ломается. Личные планы
+    (plan_id != активного плана группы) не пишутся вовсе."""
+    try:
+        if not SUPABASE_URL:
+            return
+        gpid = await _user_group_plan_id(user_id)
+        if not gpid or gpid != plan_id:
+            return
+        if not await _group_marks_available():
+            return
+        m = await sb_member_active_row(user_id)
+        code = ((m or {}).get("group_code") or "").strip()
+        if not code:
+            return
+        await HTTP_CLIENT.post(
+            f"{SUPABASE_URL}/rest/v1/group_day_marks?on_conflict=group_code,mark_date,user_id",
+            headers={**SB_HEADERS, "Prefer": "resolution=ignore-duplicates"},
+            json={"group_code": code, "mark_date": _msk_today_iso(), "user_id": user_id},
+        )
+    except Exception as e:
+        log.warning(f"[groups] group_day_marks запись пропущена user={user_id}: {e}")
+
+
+async def sb_group_day_marks(code: str, from_date: str) -> dict:
+    """Отметки дней группы: {user_id: set('YYYY-MM-DD')}. from_date —
+    нижняя граница выборки (день самого позднего вступившего): раньше
+    читать бессмысленно по честному правилу серии."""
+    try:
+        rows = await _sb_fetch_all("group_day_marks", {
+            "group_code": f"eq.{code}", "mark_date": f"gte.{from_date}",
+            "select": "user_id,mark_date",
+        })
+    except Exception:
+        return {}
+    out: dict = {}
+    if isinstance(rows, list):
+        for r0 in rows:
+            uid = r0.get("user_id")
+            d = str(r0.get("mark_date") or "")[:10]
+            if uid is None or not d:
+                continue
+            out.setdefault(uid, set()).add(d)
+    return out
+
+
+def _joined_msk_date(raw) -> object:
+    """Дата вступления в МСК (рамка дней группы). ISO-таймстамп парится
+    целиком и переводится в МСК; фолбэк — первые 10 символов (дата UTC);
+    мусор → None."""
+    try:
+        return datetime.fromisoformat(str(raw)).astimezone(MSK).date()
+    except Exception:
+        try:
+            return date.fromisoformat(str(raw or "")[:10])
+        except Exception:
+            return None
+
+
+def _perfect_streak_calc(members: list, marks: dict, today_iso: str) -> int:
+    """Длина серии идеальных дней. ЧИСТАЯ функция — покрыта тестом.
+    members: [{user_id, joined_at}]; marks: {user_id: set(даты)};
+    today_iso: сегодняшняя дата группы (МСК).
+    Правила: (1) дни до самого позднего вступившего не в счёт;
+    (2) сегодняшний день включается, только если уже отмечен всеми
+    (иначе серия заканчивается вчера); (3) пропуск обрывает серию."""
+    req = []
+    start_bound = None
+    for m in members or []:
+        if m.get("user_id") is None:
+            continue
+        req.append(m["user_id"])
+        jd = _joined_msk_date(m.get("joined_at"))
+        if jd and (start_bound is None or jd > start_bound):
+            start_bound = jd
+    if not req:
+        return 0
+    try:
+        t = date.fromisoformat(str(today_iso))
+    except Exception:
+        return 0
+    if start_bound is None:
+        start_bound = t  # без дат вступления считаем только с сегодня
+    elif start_bound > t:
+        start_bound = t  # joined_at из будущего (кривые часы) не уводит границу за сегодня
+    def covers(d) -> bool:
+        return all(d.isoformat() in marks.get(uid, set()) for uid in req)
+    d = t
+    if not covers(d):
+        d = d - timedelta(days=1)
+    n = 0
+    while d >= start_bound and n < 730 and covers(d):
+        n += 1
+        d = d - timedelta(days=1)
+    return n
+
+
+# ── Г-4 «Все читали — ждём тебя» (v1.5.24) ────────────────────────────
+# Вечерний пуш от БОТА (лимиты позывов участников не тратятся): если в
+# группе все, кроме этого участника, уже отметили свой сегодняшний день,
+# в 21:00 ЕГО поясу бот мягко сообщает «ждём только тебя». Один раз
+# в сутки человеку (guard в памяти процесса, регистрируется только при
+# успешной доставке); окно — ровно минута 21:00 по его часам, догоняющая
+# рассылка для Г-4 НЕ используется: состояние «все прочитали» устаревает
+# за минуты, а процесс, спавший в 21:00 (Render free tier), честно молчит.
+GROUP_WAIT_HOUR = 21
+GROUP_WAIT_MINUTE = 0
+_G4_SENT = {"day": "", "sent": set()}
+
+
+def _g4_local_now(row: dict, now_utc: datetime) -> datetime:
+    """Локальное время строки plan_progress (notify_tz либо МСК)."""
+    try:
+        return now_utc.astimezone(_row_tz(row))
+    except Exception:
+        return now_utc.astimezone(MSK)
+
+
+def _g4_is_waiting_moment(row: dict, now_utc: datetime) -> bool:
+    """ЧИСТАЯ: сейчас 21:00 по поясу строки И свой сегодняшний день ещё
+    не отмечен (после 21:01 окно закрыто — ретраев нет)."""
+    nl = _g4_local_now(row, now_utc)
+    return ((nl.hour, nl.minute) == (GROUP_WAIT_HOUR, GROUP_WAIT_MINUTE)
+            and (row.get("last_read_date") or "")[:10] != nl.date().isoformat())
+
+
+def _g4_others_done(rows_by_uid: dict, uid: int, now_utc: datetime) -> bool:
+    """ЧИСТАЯ: все ДРУГИЕ участники уже отметили свой сегодняшний день —
+    каждый по своему поясу. Участник без строки плана группы (None) или
+    группа без других участников → False: «все прочитали» утверждать
+    нельзя, пуш не уходит."""
+    others = [(o, r0) for o, r0 in rows_by_uid.items() if o != uid]
+    if not others:
+        return False
+    for o, r0 in others:
+        if r0 is None:
+            return False
+        nl = _g4_local_now(r0, now_utc)
+        if (r0.get("last_read_date") or "")[:10] != nl.date().isoformat():
+            return False
+    return True
+
+
+async def bible_send_group_waiting(now_msk) -> None:
+    """Г-4 в минутном тике. Порядок на группу: состав → строки плана
+    группы участников одним запросом (notify_on, last_read_date, пояс) →
+    кандидаты (21:00 его пояса, свой день не отмечен, все остальные
+    отметили СВОЙ сегодняшний) → отправка. Участник с notify_on=false
+    не получает пуш вовсе (тумблер), но его отметка учитывается для
+    других. Сбой одной группы не ломает остальные."""
+    if not SUPABASE_URL or not BIBLE_BOT_TOKEN:
+        return
+    if not await _groups_tables_available():
+        return
+    try:
+        grps = await _sb_fetch_all("reading_groups", {
+            "archived_at": "is.null", "select": "code,title,plan_id",
+        })
+    except Exception:
+        return
+    if not isinstance(grps, list) or not grps:
+        return
+    now_utc = datetime.now(timezone.utc)
+    day = now_utc.strftime("%Y-%m-%d")
+    if _G4_SENT["day"] != day:  # смена суток — чистим guard разом
+        _G4_SENT["day"] = day
+        _G4_SENT["sent"].clear()
+    for g in grps:
+        try:
+            code = (g.get("code") or "").strip()
+            pid = (g.get("plan_id") or "").strip()
+            if not code or not pid:
+                continue
+            members = await sb_group_active_members(code)
+            if not isinstance(members, list):
+                continue  # сбой чтения состава — не пушим, не ломаем
+            ids = [m.get("user_id") for m in members if m.get("user_id") is not None]
+            if len(ids) < 2:
+                continue  # «все остальные» — только в группе от 2 человек
+            prows = await _sb_fetch_all("plan_progress", {
+                "plan_id": f"eq.{pid}",
+                "user_id": "in.(" + ",".join(str(i) for i in ids) + ")",
+                "select": "user_id,last_read_date,notify_on" + _notify_tz_select(),
+            })
+            by_uid = {r0.get("user_id"): r0
+                      for r0 in (prows if isinstance(prows, list) else [])
+                      if r0.get("user_id") is not None}
+            title = _html.escape((g.get("title") or "").strip()[:40] or "Группа")
+            for uid in ids:
+                if uid in _G4_SENT["sent"]:
+                    continue
+                r0 = by_uid.get(uid)
+                if r0 is None or r0.get("notify_on") is not True:
+                    continue  # не зарегистрировал план группы / тумблер выключен
+                if not _g4_is_waiting_moment(r0, now_utc):
+                    continue
+                if not _g4_others_done(by_uid, uid, now_utc):
+                    continue
+                text = ("👏 Вся ваша группа «" + title + "» уже прочитала сегодня — ждём только тебя!\n"
+                        "Один отрывок — и день закрыт для всех.")
+                result = await bible_send(uid, text, bible_reminder_button(pid))
+                if result.get("ok"):
+                    _G4_SENT["sent"].add(uid)
+                    _DIAG["group_waiting_sent_total"] += 1
+                    log.info(f"[groups] g4 «все читали» отправлено user={uid} group={code}")
+                else:
+                    log.warning(f"[groups] g4 не доставлено user={uid} group={code}: "
+                                f"{str(result.get('description') or result)[:120]}")
+        except Exception as e:
+            log.warning(f"[groups] g4 группа {g.get('code')}: {e}")
 
 
 async def _groups_tables_available() -> bool:
@@ -4857,7 +5120,29 @@ async def group_state(request: Request, user_id: int, code: Optional[str] = None
             "streak": streak,
             "last_read_date": p.get("last_read_date") or None,
         })
-    return {"ok": True, "group": gpub, "member": True, "members": out}
+    # v1.5.24 «Пульс группы»: серия идеальных дней («все отметили свой день»
+    # подряд). None = таблицы group_day_marks ещё нет (SQL владельца не
+    # выполнен) — фронт просто не рисует бейдж, всё остальное не меняется.
+    # Серия видна только участникам (как и лидерборд).
+    perfect_streak = None
+    try:
+        if await _group_marks_available():
+            today_msk = _msk_today_iso()
+            start = today_msk
+            for m0 in members:
+                jd = _joined_msk_date(m0.get("joined_at"))
+                if jd and jd.isoformat() < start:
+                    start = jd.isoformat()
+            marks = await sb_group_day_marks(grp["code"], start)
+            perfect_streak = _perfect_streak_calc(
+                [{"user_id": m0.get("user_id"), "joined_at": m0.get("joined_at")}
+                 for m0 in members],
+                marks, today_msk)
+    except Exception as _pe:
+        log.warning(f"[groups] perfect streak расчёт не удался {grp.get('code')}: {_pe}")
+        perfect_streak = None
+    return {"ok": True, "group": gpub, "member": True, "members": out,
+            "perfect_streak": perfect_streak}
 
 
 @app.post("/group/leave")
@@ -5536,6 +5821,13 @@ async def bible_send_reminders():
         log.error(f"catchup in tick failed: {e!r}")
     # Онбординг-напоминания тем, кто нажал «Старт», но так и не выбрал план.
     await bible_send_onboarding_nudges(now_msk)
+    # Г-4 «Все читали — ждём тебя» (v1.5.24): только ЖИВОЙ тик — в
+    # догоняющую рассылку не включаем сознательно: состояние «все прочитали»
+    # устаревает за минуты, будить человека устаревшим «ждём тебя» вредно.
+    try:
+        await bible_send_group_waiting(now_msk)
+    except Exception as e:
+        log.error(f"group waiting in tick failed: {e!r}")
 
 
 # ── Догоняющая рассылка пропущенных напоминаний ──────────────────────────
